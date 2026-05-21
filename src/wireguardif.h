@@ -34,6 +34,8 @@
 #ifndef _WIREGUARDIF_H_
 #define _WIREGUARDIF_H_
 
+#include <stddef.h>
+#include <stdint.h>
 #include "lwip/arch.h"
 #include "lwip/netif.h"
 #include "lwip/ip_addr.h"
@@ -61,11 +63,11 @@ struct wireguardif_peer {
 	uint8_t greatest_timestamp[12];
 
 	// Allowed ip/netmask (can add additional later but at least one is required)
-	ip_addr_t allowed_ip;
-	ip_addr_t allowed_mask;
+	ip4_addr_t allowed_ip;
+	ip4_addr_t allowed_mask;
 
 	// End-point details (may be blank)
-	ip_addr_t endpoint_ip;
+	ip4_addr_t endpoint_ip;
 	u16_t endport_port;
 	u16_t keep_alive;
 };
@@ -103,6 +105,30 @@ struct wireguardif_peer {
  *
  */
 
+/* DERP output hook: called (from the lwIP core task) with every WireGuard
+ * encrypted packet about to be sent to a peer.  peer_pub is the 32-byte raw
+ * WireGuard public key of the destination peer.  The callback must be
+ * non-blocking — use a queue to defer any I/O. */
+typedef void (*wireguardif_derp_output_fn)(const uint8_t *peer_pub,
+                                            const uint8_t *data, uint16_t len,
+                                            void *arg);
+void wireguardif_set_derp_output(wireguardif_derp_output_fn cb, void *arg);
+
+/* Raw-rx hook: called (from the lwIP core task, under the TCPIP lock) with
+ * every packet received on the WireGuard UDP port that is NOT recognised as a
+ * WireGuard handshake or transport message.  Used to intercept disco packets
+ * that arrive on the direct UDP path before wireguard-lwip drops them. */
+typedef void (*wireguardif_raw_rx_fn)(const uint8_t *data, size_t len,
+                                       const ip4_addr_t *src_ip, u16_t src_port,
+                                       void *arg);
+void wireguardif_set_raw_rx(wireguardif_raw_rx_fn cb, void *arg);
+
+/* Inject a raw WireGuard packet (received via DERP) into the local
+ * wireguard-lwip device as if it arrived on the UDP port.
+ * src_ip/src_port are used to update the peer's cached endpoint. */
+err_t wireguardif_inject(struct netif *netif, const void *data, size_t len,
+                          const ip4_addr_t *src_ip, u16_t src_port);
+
 // Initialise a new WireGuard network interface (netif)
 err_t wireguardif_init(struct netif *netif);
 
@@ -117,7 +143,7 @@ err_t wireguardif_add_peer(struct netif *netif, struct wireguardif_peer *peer, u
 err_t wireguardif_remove_peer(struct netif *netif, u8_t peer_index);
 
 // Update the "connect" IP of the given peer
-err_t wireguardif_update_endpoint(struct netif *netif, u8_t peer_index, const ip_addr_t *ip, u16_t port);
+err_t wireguardif_update_endpoint(struct netif *netif, u8_t peer_index, const ip4_addr_t *ip, u16_t port);
 
 // Try and connect to the given peer
 err_t wireguardif_connect(struct netif *netif, u8_t peer_index);
@@ -126,6 +152,6 @@ err_t wireguardif_connect(struct netif *netif, u8_t peer_index);
 err_t wireguardif_disconnect(struct netif *netif, u8_t peer_index);
 
 // Is the given peer "up"? A peer is up if it has a valid session key it can communicate with
-err_t wireguardif_peer_is_up(struct netif *netif, u8_t peer_index, ip_addr_t *current_ip, u16_t *current_port);
+err_t wireguardif_peer_is_up(struct netif *netif, u8_t peer_index, ip4_addr_t *current_ip, u16_t *current_port);
 
 #endif /* _WIREGUARDIF_H_ */
