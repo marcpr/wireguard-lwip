@@ -38,6 +38,12 @@
 #include "lwip/netif.h"
 #include "lwip/ip.h"
 #include "lwip/udp.h"
+#include "lwip/err.h"
+#include "lwip/inet_chksum.h"
+#include "lwip/prot/ip4.h"
+#include "lwip/prot/tcp.h"
+#include "lwip/prot/udp.h"
+#include "lwip/prot/icmp.h"
 #include "lwip/mem.h"
 #include "lwip/sys.h"
 #include "lwip/timeouts.h"
@@ -45,7 +51,121 @@
 #include "wireguard.h"
 #include "crypto.h"
 
-#include <stdio.h> // TODO: Remove
+#include "lwip/tcpip.h"
+#include "esp_log.h"
+#include "esp_netif_ip_addr.h"
+static const char *WG_TAG = "wg";
+
+typedef struct {
+	struct wireguard_device *device;
+	struct pbuf *p;
+	ip_addr_t addr;
+	u16_t port;
+} wireguardif_inject_msg_t;
+
+static void wireguardif_network_rx(void *arg, struct udp_pcb *pcb, struct pbuf *p,
+										 const ip_addr_t *addr, u16_t port);
+
+static const char *wg_err_name(err_t err)
+{
+    switch (err) {
+        case ERR_OK: return "ERR_OK";
+        case ERR_MEM: return "ERR_MEM";
+        case ERR_BUF: return "ERR_BUF";
+        case ERR_TIMEOUT: return "ERR_TIMEOUT";
+        case ERR_RTE: return "ERR_RTE";
+        case ERR_VAL: return "ERR_VAL";
+        case ERR_USE: return "ERR_USE";
+        case ERR_CONN: return "ERR_CONN";
+        case ERR_IF: return "ERR_IF";
+        case ERR_ARG: return "ERR_ARG";
+        default: return "ERR_UNKNOWN";
+    }
+}
+
+static void wireguardif_inject_cb(void *arg)
+{
+	wireguardif_inject_msg_t *msg = (wireguardif_inject_msg_t *)arg;
+	if (!msg) return;
+	wireguardif_network_rx(msg->device, NULL, msg->p, &msg->addr, msg->port);
+	mem_free(msg);
+}
+
+static bool wg_ipv4_l4_sane(struct pbuf *p, const struct ip_hdr *iphdr, u16_t ip_total_len)
+{
+    u16_t ihl = IPH_HL_BYTES(iphdr);
+    if (ihl < 20 || ip_total_len < ihl || ip_total_len > p->tot_len)
+        return false;
+
+    /* Drop fragmented IPv4 for now (defensive: avoid reassembly edge-cases). */
+    u16_t off = lwip_ntohs(IPH_OFFSET(iphdr));
+    if ((off & (IP_MF | IP_OFFMASK)) != 0)
+        return false;
+
+    /* Validate IPv4 header checksum. */
+    if (inet_chksum((const void *)iphdr, ihl) != 0)
+        return false;
+
+    const uint8_t *l4 = ((const uint8_t *)iphdr) + ihl;
+    u16_t l4_len = ip_total_len - ihl;
+    ip4_addr_t src4, dst4;
+    src4.addr = iphdr->src.addr;
+    dst4.addr = iphdr->dest.addr;
+
+    if (IPH_PROTO(iphdr) == IP_PROTO_TCP) {
+        if (l4_len < 20) return false;
+        const struct tcp_hdr *th = (const struct tcp_hdr *)l4;
+        u16_t thl = (u16_t)(TCPH_HDRLEN(th) * 4);
+        if (thl < 20 || thl > l4_len) return false;
+        if (inet_chksum_pseudo(p, IP_PROTO_TCP, l4_len,
+                               &src4, &dst4) != 0)
+            return false;
+        return true;
+    }
+
+    if (IPH_PROTO(iphdr) == IP_PROTO_UDP) {
+        if (l4_len < 8) return false;
+        const struct udp_hdr *uh = (const struct udp_hdr *)l4;
+        u16_t udp_len = lwip_ntohs(uh->len);
+        if (udp_len < 8 || udp_len > l4_len) return false;
+        if (uh->chksum != 0 &&
+            inet_chksum_pseudo(p, IP_PROTO_UDP, udp_len, &src4, &dst4) != 0)
+            return false;
+        return true;
+    }
+
+    if (IPH_PROTO(iphdr) == IP_PROTO_ICMP) {
+        if (l4_len < 8) return false;
+        if (inet_chksum((const void *)l4, l4_len) != 0)
+            return false;
+        return true;
+    }
+
+    /* Strict allowlist for WG-injected IPv4 packets. */
+    return false;
+}
+
+/* DERP output hook: when set, every WireGuard packet sent to a peer is also
+ * forwarded to this callback (called from the lwIP core task). */
+static wireguardif_derp_output_fn s_derp_output_cb  = NULL;
+static void                      *s_derp_output_arg = NULL;
+
+void wireguardif_set_derp_output(wireguardif_derp_output_fn cb, void *arg)
+{
+    s_derp_output_cb  = cb;
+    s_derp_output_arg = arg;
+}
+
+/* Raw-rx hook: called with packets that arrive on the WireGuard UDP port but
+ * are not recognised as any WireGuard message type (e.g. disco packets). */
+static wireguardif_raw_rx_fn s_raw_rx_cb  = NULL;
+static void                  *s_raw_rx_arg = NULL;
+
+void wireguardif_set_raw_rx(wireguardif_raw_rx_fn cb, void *arg)
+{
+    s_raw_rx_cb  = cb;
+    s_raw_rx_arg = arg;
+}
 
 #define WIREGUARDIF_TIMER_MSECS 400
 
@@ -64,7 +184,7 @@ static struct wireguard_peer *peer_lookup_by_allowed_ip(struct wireguard_device 
 		tmp = &device->peers[x];
 		if (tmp->valid) {
 			for (y=0; y < WIREGUARD_MAX_SRC_IPS; y++) {
-				if ((tmp->allowed_source_ips[y].valid) && ip_addr_netcmp(ipaddr, &tmp->allowed_source_ips[y].ip, &tmp->allowed_source_ips[y].mask)) {
+				if ((tmp->allowed_source_ips[y].valid) && ip4_addr_netcmp(ipaddr, ip_2_ip4(&tmp->allowed_source_ips[y].ip), ip_2_ip4(&tmp->allowed_source_ips[y].mask))) {
 					result = tmp;
 					break;
 				}
@@ -80,12 +200,22 @@ static bool wireguardif_can_send_initiation(struct wireguard_peer *peer) {
 
 static err_t wireguardif_peer_output(struct netif *netif, struct pbuf *q, struct wireguard_peer *peer) {
 	struct wireguard_device *device = (struct wireguard_device *)netif->state;
-	// Send to last know port, not the connect port
-	//TODO: Support DSCP and ECN - lwip requires this set on PCB globally, not per packet
+
+	/* Capture raw WireGuard packet for DERP BEFORE udp_sendto prepends
+	 * UDP/IP/Ethernet headers and shifts the pbuf payload pointer. */
+	if (s_derp_output_cb) {
+		uint16_t len = q->tot_len;
+		if (len <= 1500) {
+			uint8_t tmp[1500];
+			pbuf_copy_partial(q, tmp, len, 0);
+			s_derp_output_cb(peer->public_key, tmp, len, s_derp_output_arg);
+		}
+	}
+
 	return udp_sendto(device->udp_pcb, q, &peer->ip, peer->port);
 }
 
-static err_t wireguardif_device_output(struct wireguard_device *device, struct pbuf *q, const ip4_addr_t *ipaddr, u16_t port) {
+static err_t wireguardif_device_output(struct wireguard_device *device, struct pbuf *q, const ip_addr_t *ipaddr, u16_t port) {
 	return udp_sendto(device->udp_pcb, q, ipaddr, port);
 }
 
@@ -270,13 +400,17 @@ static void wireguardif_process_data_message(struct wireguard_device *device, st
 				(keypair->sending_counter < REJECT_AFTER_MESSAGES)
 
 		) {
+			if (data_len < WIREGUARD_AUTHTAG_LEN) {
+				return;
+			}
 
 			nonce = U8TO64_LITTLE(data_hdr->counter);
 			src = &data_hdr->enc_packet[0];
 			src_len = data_len;
 
-			// We don't know the unpadded size until we have decrypted the packet and validated/inspected the IP header
-			pbuf = pbuf_alloc(PBUF_TRANSPORT, src_len - WIREGUARD_AUTHTAG_LEN, PBUF_RAM);
+			/* Inner payload is a full IP packet destined for ip_input(), so allocate
+			 * at PBUF_IP layer (not PBUF_TRANSPORT) to match lwIP input expectations. */
+			pbuf = pbuf_alloc(PBUF_IP, src_len - WIREGUARD_AUTHTAG_LEN, PBUF_RAM);
 			if (pbuf) {
 				// Decrypt the packet
 				memset(pbuf->payload, 0, pbuf->tot_len);
@@ -311,15 +445,27 @@ static void wireguardif_process_data_message(struct wireguard_device *device, st
 							// Also check packet length!
 #if LWIP_IPV4
 							if (IPH_V(iphdr) == 4) {
+								u16_t ihl_bytes = IPH_HL_BYTES(iphdr);
+								u16_t ip_total_len = PP_NTOHS(IPH_LEN(iphdr));
+								if (ihl_bytes < 20 || ihl_bytes > pbuf->tot_len ||
+								    ip_total_len < ihl_bytes || ip_total_len > pbuf->tot_len) {
+									src_ok = false;
+									header_len = 0xFFFF;
+								} else {
+									if (!wg_ipv4_l4_sane(pbuf, iphdr, ip_total_len)) {
+										src_ok = false;
+										header_len = 0xFFFF;
+									}
 								ip_addr_copy_from_ip4(src_ip, iphdr->src);
 								for (x=0; x < WIREGUARD_MAX_SRC_IPS; x++) {
 									if (peer->allowed_source_ips[x].valid) {
-										if (ip_addr_netcmp(&src_ip, &peer->allowed_source_ips[x].ip, &peer->allowed_source_ips[x].mask)) {
+										if (ip4_addr_net_eq(ip_2_ip4(&src_ip), ip_2_ip4(&peer->allowed_source_ips[x].ip), ip_2_ip4(&peer->allowed_source_ips[x].mask))) {
 											src_ok = true;
-											header_len = PP_NTOHS(IPH_LEN(iphdr));
+											header_len = ip_total_len;
 											break;
 										}
 									}
+								}
 								}
 							}
 #endif /* LWIP_IPV4 */
@@ -334,10 +480,17 @@ static void wireguardif_process_data_message(struct wireguard_device *device, st
 
 								// 5. If the plaintext packet has not been dropped, it is inserted into the receive queue of the wg0 interface.
 								if (src_ok) {
+									if (header_len < pbuf->tot_len)
+										pbuf_realloc(pbuf, header_len);
 									// Send packet to be process by LWIP
-									ip_input(pbuf, device->netif);
-									// pbuf is owned by IP layer now
+									err_t in_err = ip_input(pbuf, device->netif);
+									/* pbuf ownership transfers to lwIP input path regardless
+									 * of ERR_OK/drop return codes. Never free it here after
+									 * calling ip_input(), or double-free/ref corruption can occur. */
 									pbuf = NULL;
+									if (in_err != ERR_OK) {
+										ESP_LOGW(WG_TAG, "ip_input failed err=%d(%s) len=%u", in_err, wg_err_name(in_err), (unsigned)header_len);
+									}
 								}
 							} else {
 								// IP header is corrupt or lied about packet size
@@ -421,20 +574,21 @@ static size_t get_source_addr_port(const ip_addr_t *addr, u16_t port, uint8_t *b
 
 #if LWIP_IPV4
 	if (IP_IS_V4(addr) && (buflen >= 4)) {
-		U32TO8_BIG(buf + result, PP_NTOHL(ip4_addr_get_u32(addr)));
+		U32TO8_BIG(buf + result, PP_NTOHL(ip4_addr_get_u32(ip_2_ip4(addr))));
 		result += 4;
 	}
 #endif
 #if LWIP_IPV6
-	if (IP_IS_V4(addr) && (buflen >= 16)) {
-		U16TO8_BIG(buf + result + 0, IP6_ADDR_BLOCK1(addr));
-		U16TO8_BIG(buf + result + 2, IP6_ADDR_BLOCK2(addr));
-		U16TO8_BIG(buf + result + 4, IP6_ADDR_BLOCK3(addr));
-		U16TO8_BIG(buf + result + 6, IP6_ADDR_BLOCK4(addr));
-		U16TO8_BIG(buf + result + 8, IP6_ADDR_BLOCK5(addr));
-		U16TO8_BIG(buf + result + 10, IP6_ADDR_BLOCK6(addr));
-		U16TO8_BIG(buf + result + 12, IP6_ADDR_BLOCK7(addr));
-		U16TO8_BIG(buf + result + 14, IP6_ADDR_BLOCK8(addr));
+	if (IP_IS_V6(addr) && (buflen >= 16)) {
+		const ip6_addr_t *ip6 = ip_2_ip6(addr);
+		U16TO8_BIG(buf + result + 0, IP6_ADDR_BLOCK1(ip6));
+		U16TO8_BIG(buf + result + 2, IP6_ADDR_BLOCK2(ip6));
+		U16TO8_BIG(buf + result + 4, IP6_ADDR_BLOCK3(ip6));
+		U16TO8_BIG(buf + result + 6, IP6_ADDR_BLOCK4(ip6));
+		U16TO8_BIG(buf + result + 8, IP6_ADDR_BLOCK5(ip6));
+		U16TO8_BIG(buf + result + 10, IP6_ADDR_BLOCK6(ip6));
+		U16TO8_BIG(buf + result + 12, IP6_ADDR_BLOCK7(ip6));
+		U16TO8_BIG(buf + result + 14, IP6_ADDR_BLOCK8(ip6));
 		result += 16;
 	}
 #endif
@@ -534,10 +688,27 @@ void wireguardif_network_rx(void *arg, struct udp_pcb *pcb, struct pbuf *p, cons
 	LWIP_ASSERT("wireguardif_network_rx: invalid arg", arg != NULL);
 	LWIP_ASSERT("wireguardif_network_rx: invalid pbuf", p != NULL);
 	// We have received a packet from the base_netif to our UDP port - process this as a possible Wireguard packet
+	ESP_LOGI(WG_TAG, "udp rx %u bytes from " IPSTR ":%u",
+	         (unsigned)p->len, IP2STR(ip_2_ip4(addr)), port);
 	struct wireguard_device *device = (struct wireguard_device *)arg;
 	struct wireguard_peer *peer;
 	uint8_t *data = p->payload;
-	size_t len = p->len; // This buf, not chained ones
+	uint8_t *flat = NULL;
+	size_t len = p->tot_len;
+	if (len == 0) {
+		pbuf_free(p);
+		return;
+	}
+	if (p->tot_len != p->len) {
+		flat = mem_malloc(len);
+		if (!flat) {
+			ESP_LOGW(WG_TAG, "udp rx flatten OOM len=%u", (unsigned)len);
+			pbuf_free(p);
+			return;
+		}
+		pbuf_copy_partial(p, flat, len, 0);
+		data = flat;
+	}
 
 	struct message_handshake_initiation *msg_initiation;
 	struct message_handshake_response *msg_response;
@@ -592,6 +763,7 @@ void wireguardif_network_rx(void *arg, struct udp_pcb *pcb, struct pbuf *p, cons
 			break;
 
 		case MESSAGE_TRANSPORT_DATA:
+			if (len < 16) break;
 			msg_data = (struct message_transport_data *)data;
 			peer = peer_lookup_by_receiver(device, msg_data->receiver);
 			if (peer) {
@@ -601,9 +773,11 @@ void wireguardif_network_rx(void *arg, struct udp_pcb *pcb, struct pbuf *p, cons
 			break;
 
 		default:
-			// Unknown or bad packet header
+			if (s_raw_rx_cb)
+				s_raw_rx_cb(data, len, ip_2_ip4(addr), port, s_raw_rx_arg);
 			break;
 	}
+	if (flat) mem_free(flat);
 	// Release data!
 	pbuf_free(p);
 }
@@ -614,6 +788,9 @@ static err_t wireguard_start_handshake(struct netif *netif, struct wireguard_pee
 	struct pbuf *pbuf;
 	struct message_handshake_initiation msg;
 
+	ESP_LOGI(WG_TAG, "handshake → " IPSTR ":%u",
+	         IP2STR(ip_2_ip4(&peer->ip)), peer->port);
+
 	pbuf = wireguardif_initiate_handshake(device, peer, &msg, &result);
 	if (pbuf) {
 		result = wireguardif_peer_output(netif, pbuf, peer);
@@ -622,6 +799,14 @@ static err_t wireguard_start_handshake(struct netif *netif, struct wireguard_pee
 		peer->last_initiation_tx = wireguard_sys_now();
 		memcpy(peer->handshake_mac1, msg.mac1, WIREGUARD_COOKIE_LEN);
 		peer->handshake_mac1_valid = true;
+		if (result == ERR_OK) {
+			ESP_LOGI(WG_TAG, "handshake sent err=%d", result);
+		} else {
+			ESP_LOGW(WG_TAG, "handshake send fail dst=" IPSTR ":%u err=%d(%s)",
+			         IP2STR(ip_2_ip4(&peer->ip)), peer->port, result, wg_err_name(result));
+		}
+	} else {
+		ESP_LOGW(WG_TAG, "handshake build failed err=%d", result);
 	}
 	return result;
 }
@@ -680,7 +865,7 @@ err_t wireguardif_disconnect(struct netif *netif, u8_t peer_index) {
 	return result;
 }
 
-err_t wireguardif_peer_is_up(struct netif *netif, u8_t peer_index, ip_addr_t *current_ip, u16_t *current_port) {
+err_t wireguardif_peer_is_up(struct netif *netif, u8_t peer_index, ip4_addr_t *current_ip, u16_t *current_port) {
 	struct wireguard_peer *peer;
 	err_t result = wireguardif_lookup_peer(netif, peer_index, &peer);
 	if (result == ERR_OK) {
@@ -690,7 +875,7 @@ err_t wireguardif_peer_is_up(struct netif *netif, u8_t peer_index, ip_addr_t *cu
 			result = ERR_CONN;
 		}
 		if (current_ip) {
-			*current_ip = peer->ip;
+			*current_ip = *ip_2_ip4(&peer->ip);
 		}
 		if (current_port) {
 			*current_port = peer->port;
@@ -710,11 +895,11 @@ err_t wireguardif_remove_peer(struct netif *netif, u8_t peer_index) {
 	return result;
 }
 
-err_t wireguardif_update_endpoint(struct netif *netif, u8_t peer_index, const ip_addr_t *ip, u16_t port) {
+err_t wireguardif_update_endpoint(struct netif *netif, u8_t peer_index, const ip4_addr_t *ip, u16_t port) {
 	struct wireguard_peer *peer;
 	err_t result = wireguardif_lookup_peer(netif, peer_index, &peer);
 	if (result == ERR_OK) {
-		peer->connect_ip = *ip;
+		ip_addr_copy_from_ip4(peer->connect_ip, *ip);
 		peer->connect_port = port;
 		result = ERR_OK;
 	}
@@ -732,8 +917,6 @@ err_t wireguardif_add_peer(struct netif *netif, struct wireguardif_peer *p, u8_t
 	size_t public_key_len = sizeof(public_key);
 	struct wireguard_peer *peer = NULL;
 
-	uint32_t t1 = wireguard_sys_now();
-
 	if (wireguard_base64_decode(p->public_key, public_key, &public_key_len)
 			&& (public_key_len == WIREGUARD_PUBLIC_KEY_LEN)) {
 
@@ -746,7 +929,7 @@ err_t wireguardif_add_peer(struct netif *netif, struct wireguardif_peer *p, u8_t
 
 				if (wireguard_peer_init(device, peer, public_key, p->preshared_key)) {
 
-					peer->connect_ip = p->endpoint_ip;
+					ip_addr_copy_from_ip4(peer->connect_ip, p->endpoint_ip);
 					peer->connect_port = p->endport_port;
 					peer->ip = peer->connect_ip;
 					peer->port = peer->connect_port;
@@ -755,7 +938,12 @@ err_t wireguardif_add_peer(struct netif *netif, struct wireguardif_peer *p, u8_t
 					} else {
 						peer->keepalive_interval = p->keep_alive;
 					}
-					peer_add_ip(peer, p->allowed_ip, p->allowed_mask);
+					{
+						ip_addr_t _aip, _amask;
+						ip_addr_copy_from_ip4(_aip,  p->allowed_ip);
+						ip_addr_copy_from_ip4(_amask, p->allowed_mask);
+						peer_add_ip(peer, _aip, _amask);
+					}
 					memcpy(peer->greatest_timestamp, p->greatest_timestamp, sizeof(peer->greatest_timestamp));
 
 					result = ERR_OK;
@@ -771,9 +959,6 @@ err_t wireguardif_add_peer(struct netif *netif, struct wireguardif_peer *p, u8_t
 	} else {
 		result = ERR_ARG;
 	}
-
-	uint32_t t2 = wireguard_sys_now();
-	printf("Adding peer took %ldms\r\n", (t2-t1));
 
 	if (peer_index) {
 		if (peer) {
@@ -837,8 +1022,13 @@ static void wireguardif_tmr(void *arg) {
 	// Reschedule this timer
 	sys_timeout(WIREGUARDIF_TIMER_MSECS, wireguardif_tmr, device);
 
+	static int tmr_tick = 0;
+	if (++tmr_tick % 25 == 0)  /* ~10s */
+		ESP_LOGI(WG_TAG, "tmr tick %d device_valid=%d", tmr_tick, device->valid);
+
 	// Check periodic things
 	bool link_up = false;
+	bool handshake_sent_this_tick = false;
 	for (x=0; x < WIREGUARD_MAX_PEERS; x++) {
 		peer = &device->peers[x];
 		if (peer->valid) {
@@ -861,8 +1051,12 @@ static void wireguardif_tmr(void *arg) {
 			if (should_send_keepalive(peer)) {
 				wireguardif_send_keepalive(device, peer);
 			}
-			if (should_send_initiation(peer)) {
+			/* Limit to one handshake per timer tick: with many peers all
+			 * without sessions, sending them all at once floods the pbuf
+			 * pool and starves the TCP/HTTP stack. */
+			if (!handshake_sent_this_tick && should_send_initiation(peer)) {
 				wireguard_start_handshake(device->netif, peer);
+				handshake_sent_this_tick = true;
 			}
 
 			if ((peer->curr_keypair.valid) || (peer->prev_keypair.valid)) {
@@ -965,6 +1159,36 @@ err_t wireguardif_init(struct netif *netif) {
 		result = ERR_ARG;
 	}
 	return result;
+}
+
+/* Inject a raw WireGuard packet received via DERP into the wireguard-lwip
+ * processing path.  Called from outside the lwIP core — acquires the lock. */
+err_t wireguardif_inject(struct netif *netif, const void *data, size_t len,
+                          const ip4_addr_t *src_ip, u16_t src_port)
+{
+	if (!netif || !netif->state) return ERR_ARG;
+	if (len == 0 || len > 65535) return ERR_ARG;
+
+	struct pbuf *p = pbuf_alloc(PBUF_RAW, (u16_t)len, PBUF_RAM);
+	if (!p) return ERR_MEM;
+	memcpy(p->payload, data, len);
+
+	wireguardif_inject_msg_t *msg = mem_malloc(sizeof(*msg));
+	if (!msg) {
+		pbuf_free(p);
+		return ERR_MEM;
+	}
+	msg->device = (struct wireguard_device *)netif->state;
+	msg->p = p;
+	ip_addr_copy_from_ip4(msg->addr, *src_ip);
+	msg->port = src_port;
+
+	err_t err = tcpip_callback(wireguardif_inject_cb, msg);
+	if (err != ERR_OK) {
+		pbuf_free(p);
+		mem_free(msg);
+	}
+	return err;
 }
 
 void wireguardif_peer_init(struct wireguardif_peer *peer) {
